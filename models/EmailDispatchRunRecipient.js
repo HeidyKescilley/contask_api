@@ -15,11 +15,21 @@ const EmailDispatchRunRecipient = db.define(
     },
     companyId: {
       type: DataTypes.INTEGER,
-      allowNull: false,
+      allowNull: true,
       references: {
         model: "Companies",
         key: "id",
       },
+      comment: "Vazio quando o destinatário é um usuário do sistema (comunicados)",
+    },
+    userId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: {
+        model: "Users",
+        key: "id",
+      },
+      comment: "Preenchido quando o destinatário é um usuário do sistema (comunicados)",
     },
     emailTo: {
       type: DataTypes.STRING,

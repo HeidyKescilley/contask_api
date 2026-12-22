@@ -191,10 +191,22 @@ async function cleanupDuplicateIndexes() {
   }
 }
 
+// Comunicados também vão para usuários, que não têm empresa. No MySQL o sync({ alter: true }) não
+// muda NULL/NOT NULL de colunas com chave estrangeira, então o ajuste é feito aqui, uma única vez.
+async function allowRecipientsWithoutCompany() {
+  const table = EmailDispatchRunRecipient.getTableName();
+  const columns = await sequelize.getQueryInterface().describeTable(table);
+  if (columns.companyId.allowNull) return;
+  await sequelize.query(`ALTER TABLE \`${table}\` MODIFY \`companyId\` INTEGER NULL`);
+  logger.info(`${table}.companyId agora aceita nulo.`);
+}
+
 cleanupDuplicateIndexes().then(() =>
   sequelize
     .sync({ alter: true })
     .then(async () => {
+      await allowRecipientsWithoutCompany();
+
       // Seed impostos padrão (findOrCreate — não duplica em restart)
       for (const tax of DEFAULT_TAXES) {
         await CompanyTax.findOrCreate({

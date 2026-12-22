@@ -47,7 +47,7 @@ const runDueDispatches = async () => {
       try {
         await enqueueDispatch(dispatch.id, { triggerType: "automatic" });
       } catch (err) {
-        const level = err.code === "ALREADY_RUNNING" || err.code === "ARCHIVED" ? "warn" : "error";
+        const level = ["ALREADY_RUNNING", "ARCHIVED", "NO_RECIPIENTS"].includes(err.code) ? "warn" : "error";
         logger[level](`[EmailDispatch] Agendamento da automação ${dispatch.id} não enfileirado: ${err.message}`);
       }
     }

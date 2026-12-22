@@ -10,6 +10,7 @@ const User = require("../models/User");
 const { encrypt } = require("../helpers/crypto");
 const { computeNextRun } = require("../utils/nextRun");
 const { enqueueDispatch, cancelPendingForDispatch } = require("../services/emailDispatchSender");
+const { parseAudienceFilters, resolveBroadcastAudience } = require("../services/broadcastAudience");
 const logger = require("../logger/logger");
 
 // Pixel PNG 1x1 transparente, servido pelo endpoint de rastreio de abertura
@@ -61,6 +62,17 @@ function validateScheduleFields(body) {
   return null;
 }
 
+// O mesmo endereço pode representar várias empresas (ou um usuário, sem empresa nenhuma),
+// então não existe uma razão social certa para colocar em um comunicado.
+function validateBroadcastContent({ subject, bodyContent }) {
+  if (`${subject} ${bodyContent}`.includes("{{{RAZAO_SOCIAL}}}")) {
+    return "A variável Razão Social não pode ser usada em comunicados: cada pessoa recebe um único e-mail, mesmo respondendo por várias empresas.";
+  }
+  return null;
+}
+
+const isTrue = (value) => value === true || value === "true";
+
 module.exports = class EmailDispatchController {
   static async create(req, res) {
     try {
@@ -99,9 +111,20 @@ module.exports = class EmailDispatchController {
         scheduleHour: toIntOrNull(req.body.scheduleHour),
         scheduleMinute: toIntOrNull(req.body.scheduleMinute) ?? 0,
         createdById: req.user.id,
+        kind: req.body.kind === "broadcast" ? "broadcast" : "automation",
       };
 
-      const validationError = validateScheduleFields(payload);
+      let validationError = validateScheduleFields(payload);
+      if (payload.kind === "broadcast") {
+        payload.ccEmail = null;
+        payload.includeUsers = isTrue(req.body.includeUsers);
+        validationError = validationError || validateBroadcastContent(payload);
+        try {
+          payload.audienceFilters = parseAudienceFilters(req.body.audienceFilters);
+        } catch (err) {
+          validationError = validationError || err.message;
+        }
+      }
       if (validationError) {
         if (req.file) removeSignatureFile(req.file.filename);
         return res.status(400).json({ message: validationError });
@@ -113,7 +136,7 @@ module.exports = class EmailDispatchController {
 
       const dispatch = await EmailDispatch.create(payload);
 
-      if (req.body.companyIds) {
+      if (dispatch.kind === "automation" && req.body.companyIds) {
         const companyIds = JSON.parse(req.body.companyIds);
         await dispatch.setCompanies(companyIds);
       }
@@ -168,11 +191,22 @@ module.exports = class EmailDispatchController {
       if (fromPassword) payload.fromPasswordEncrypted = encrypt(fromPassword);
 
       if (req.file) {
-        removeSignatureFile(dispatch.signatureImagePath);
         payload.signatureImagePath = req.file.filename;
       }
 
-      const validationError = validateScheduleFields(payload);
+      let validationError = validateScheduleFields(payload);
+      if (dispatch.kind === "broadcast") {
+        payload.ccEmail = null;
+        if (req.body.includeUsers !== undefined) payload.includeUsers = isTrue(req.body.includeUsers);
+        validationError = validationError || validateBroadcastContent(payload);
+        if (req.body.audienceFilters !== undefined) {
+          try {
+            payload.audienceFilters = parseAudienceFilters(req.body.audienceFilters);
+          } catch (err) {
+            validationError = validationError || err.message;
+          }
+        }
+      }
       if (validationError) {
         if (req.file) removeSignatureFile(req.file.filename);
         return res.status(400).json({ message: validationError });
@@ -187,9 +221,11 @@ module.exports = class EmailDispatchController {
       payload.approvedById = null;
       payload.approvedAt = null;
 
+      const previousSignature = dispatch.signatureImagePath;
       await dispatch.update(payload);
+      if (req.file) removeSignatureFile(previousSignature);
 
-      if (req.body.companyIds) {
+      if (dispatch.kind === "automation" && req.body.companyIds) {
         const companyIds = JSON.parse(req.body.companyIds);
         await dispatch.setCompanies(companyIds);
       }
@@ -198,6 +234,22 @@ module.exports = class EmailDispatchController {
       return res.status(200).json(serializeDispatch(dispatch));
     } catch (error) {
       logger.error(`[EmailDispatch] Erro ao atualizar automação ${req.params.id}: ${error.message}`);
+      return res.status(500).json({ message: error.message });
+    }
+  }
+
+  // Mostra quem receberia um comunicado com os filtros informados. Não envia nem grava nada.
+  static async previewAudience(req, res) {
+    let filters;
+    try {
+      filters = parseAudienceFilters(req.body.filters);
+    } catch (error) {
+      return res.status(400).json({ message: error.message });
+    }
+    try {
+      return res.status(200).json(await resolveBroadcastAudience(filters, isTrue(req.body.includeUsers)));
+    } catch (error) {
+      logger.error(`[EmailDispatch] Erro ao calcular destinatários do comunicado: ${error.message}`);
       return res.status(500).json({ message: error.message });
     }
   }
@@ -314,7 +366,7 @@ module.exports = class EmailDispatchController {
         await enqueueDispatch(dispatch.id, { triggerType: "manual", triggeredById: req.user.id });
       } catch (err) {
         if (err.code === "ALREADY_RUNNING") return res.status(409).json({ message: err.message });
-        if (err.code === "ARCHIVED") return res.status(400).json({ message: err.message });
+        if (err.code === "ARCHIVED" || err.code === "NO_RECIPIENTS") return res.status(400).json({ message: err.message });
         throw err;
       }
 
@@ -386,12 +438,15 @@ module.exports = class EmailDispatchController {
     try {
       const run = await EmailDispatchRun.findByPk(req.params.runId, {
         include: [
-          { model: EmailDispatch, as: "dispatch", attributes: ["id", "name", "subject", "fromEmail", "fromName"] },
+          { model: EmailDispatch, as: "dispatch", attributes: ["id", "name", "kind", "subject", "fromEmail", "fromName"] },
           { model: User, as: "triggeredBy", attributes: ["id", "name"] },
           {
             model: EmailDispatchRunRecipient,
             as: "recipients",
-            include: [{ model: Company, as: "company", attributes: ["id", "name", "num", "email"] }],
+            include: [
+              { model: Company, as: "company", attributes: ["id", "name", "num", "email"] },
+              { model: User, as: "user", attributes: ["id", "name"] },
+            ],
             separate: true,
             order: [["id", "ASC"]],
           },

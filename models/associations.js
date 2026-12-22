@@ -241,8 +241,11 @@ EmailDispatchRun.belongsTo(User, { foreignKey: "triggeredById", as: "triggeredBy
 EmailDispatchRun.hasMany(EmailDispatchRunRecipient, { foreignKey: "runId", as: "recipients", onDelete: "CASCADE" });
 EmailDispatchRunRecipient.belongsTo(EmailDispatchRun, { foreignKey: "runId", as: "run" });
 
-Company.hasMany(EmailDispatchRunRecipient, { foreignKey: "companyId", as: "emailDispatchRecipients" });
-EmailDispatchRunRecipient.belongsTo(Company, { foreignKey: "companyId", as: "company" });
+// onDelete explícito: companyId/userId aceitam nulo, e o padrão do Sequelize seria SET NULL
+Company.hasMany(EmailDispatchRunRecipient, { foreignKey: "companyId", as: "emailDispatchRecipients", onDelete: "CASCADE" });
+EmailDispatchRunRecipient.belongsTo(Company, { foreignKey: "companyId", as: "company", onDelete: "CASCADE" });
+User.hasMany(EmailDispatchRunRecipient, { foreignKey: "userId", as: "emailDispatchRecipients", onDelete: "CASCADE" });
+EmailDispatchRunRecipient.belongsTo(User, { foreignKey: "userId", as: "user", onDelete: "CASCADE" });
 
 // Associações para Acompanhamento de Processos
 const ProcessTemplate = require("./ProcessTemplate");

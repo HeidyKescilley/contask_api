@@ -38,6 +38,7 @@ const upload = multer({
 router.get("/track/:token.png", EmailDispatchController.trackOpen);
 
 router.post("/create", verifyToken, upload.single("signatureImage"), activityLogger, EmailDispatchController.create);
+router.post("/audience-preview", verifyToken, activityLogger, EmailDispatchController.previewAudience);
 router.get("/all", verifyToken, activityLogger, EmailDispatchController.list);
 router.get("/runs/:runId", verifyToken, activityLogger, EmailDispatchController.getRunDetail);
 router.get("/:id", verifyToken, activityLogger, EmailDispatchController.getOne);

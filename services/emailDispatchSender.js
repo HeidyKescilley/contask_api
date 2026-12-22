@@ -18,6 +18,7 @@ const EmailDispatchRun = require("../models/EmailDispatchRun");
 const EmailDispatchRunRecipient = require("../models/EmailDispatchRunRecipient");
 const Company = require("../models/Company");
 const { decrypt } = require("../helpers/crypto");
+const { resolveBroadcastAudience } = require("./broadcastAudience");
 const { resolveDispatchVariables, substituteVariables } = require("../utils/templateVariables");
 const logger = require("../logger/logger");
 
@@ -66,12 +67,58 @@ function buildHtmlBody(bodyContent, hasSignature, trackingToken) {
   return html + extras;
 }
 
+// Automação: um envio por e-mail de cada empresa selecionada.
+function buildAutomationRows(companies) {
+  const rows = [];
+  for (const company of companies) {
+    const emails = parseRecipientEmails(company);
+    if (emails.length === 0) {
+      rows.push({
+        companyId: company.id,
+        emailTo: "",
+        status: "failed",
+        errorMessage: "Empresa sem e-mail cadastrado.",
+      });
+      continue;
+    }
+    for (const email of emails) {
+      rows.push({ companyId: company.id, emailTo: email, status: "pending" });
+    }
+  }
+  return rows;
+}
+
+// Comunicado: um envio por endereço único entre empresas e usuários.
+async function buildBroadcastRows(dispatch) {
+  const audience = await resolveBroadcastAudience(dispatch.audienceFilters, dispatch.includeUsers);
+  if (audience.recipients.length === 0) {
+    const err = new Error("Nenhum destinatário com e-mail válido para os filtros deste comunicado.");
+    err.code = "NO_RECIPIENTS";
+    throw err;
+  }
+  return [
+    ...audience.recipients.map((r) => ({
+      companyId: r.companyId,
+      userId: r.userId,
+      emailTo: r.email,
+      status: "pending",
+    })),
+    ...audience.invalid.map((r) => ({
+      companyId: r.companyId,
+      userId: r.userId,
+      emailTo: r.email,
+      status: "failed",
+      errorMessage: r.reason,
+    })),
+  ];
+}
+
 // ── Enfileirar ───────────────────────────────────────────────────────────────
 
 const enqueuing = new Set();
 
 // Cria a execução e os destinatários pendentes. Não envia nada.
-// Lança erro com .code = "ALREADY_RUNNING" | "ARCHIVED" quando não pode enfileirar.
+// Lança erro com .code = "ALREADY_RUNNING" | "ARCHIVED" | "NO_RECIPIENTS" quando não pode enfileirar.
 async function enqueueDispatch(dispatchId, { triggerType, triggeredById = null } = {}) {
   if (enqueuing.has(dispatchId)) {
     const err = new Error("Esta automação já está sendo enfileirada.");
@@ -100,26 +147,12 @@ async function enqueueDispatch(dispatchId, { triggerType, triggeredById = null }
       throw err;
     }
 
-    const companies = dispatch.companies || [];
-    const rows = [];
-    for (const company of companies) {
-      const emails = parseRecipientEmails(company);
-      if (emails.length === 0) {
-        rows.push({
-          companyId: company.id,
-          emailTo: "",
-          status: "failed",
-          errorMessage: "Empresa sem e-mail cadastrado.",
-        });
-        continue;
-      }
-      for (const email of emails) {
-        rows.push({
-          companyId: company.id,
-          emailTo: email,
-          status: "pending",
-          trackingToken: dispatch.bodyFormat === "html" ? crypto.randomBytes(16).toString("hex") : null,
-        });
+    const rows = dispatch.kind === "broadcast"
+      ? await buildBroadcastRows(dispatch)
+      : buildAutomationRows(dispatch.companies || []);
+    if (dispatch.bodyFormat === "html") {
+      for (const row of rows) {
+        if (row.status === "pending") row.trackingToken = crypto.randomBytes(16).toString("hex");
       }
     }
 
@@ -227,7 +260,8 @@ async function sendRecipient(transporter, dispatch, recipient, signatureAttachme
     to: recipient.emailTo,
     subject,
   };
-  if (dispatch.ccEmail) {
+  // Comunicado nunca usa Cc: a pessoa em cópia receberia uma mensagem por destinatário
+  if (dispatch.ccEmail && dispatch.kind !== "broadcast") {
     const cc = dispatch.ccEmail.split(",").map((e) => e.trim()).filter(Boolean);
     if (cc.length > 0) mailOptions.cc = cc.join(",");
   }
@@ -239,6 +273,11 @@ async function sendRecipient(transporter, dispatch, recipient, signatureAttachme
   }
 
   return transporter.sendMail(mailOptions);
+}
+
+function describeRecipient(recipient) {
+  if (recipient.company) return `empresa ${recipient.companyId} - ${recipient.company.name}`;
+  return `usuário ${recipient.userId}`;
 }
 
 let processing = false;
@@ -284,7 +323,7 @@ async function processQueue() {
             },
           ],
         },
-        { model: Company, as: "company", required: true },
+        { model: Company, as: "company", required: false }, // vazio quando o destinatário é um usuário
       ],
       order: [
         [{ model: EmailDispatchRun, as: "run" }, "startedAt", "ASC"],
@@ -337,10 +376,10 @@ async function processQueue() {
           sentAt: new Date(),
           smtpResponse: info.response || info.messageId || null,
         });
-        logger.info(`[EmailDispatch] Execução #${recipient.runId}: enviado para ${recipient.emailTo} (empresa ${recipient.companyId} - ${recipient.company.name}).`);
+        logger.info(`[EmailDispatch] Execução #${recipient.runId}: enviado para ${recipient.emailTo} (${describeRecipient(recipient)}).`);
       } catch (err) {
         await recipient.update({ status: "failed", attemptedAt, errorMessage: err.message });
-        logger.error(`[EmailDispatch] Execução #${recipient.runId}: falha ao enviar para ${recipient.emailTo} (empresa ${recipient.companyId}): ${err.message}`);
+        logger.error(`[EmailDispatch] Execução #${recipient.runId}: falha ao enviar para ${recipient.emailTo} (${describeRecipient(recipient)}): ${err.message}`);
       }
     }
 

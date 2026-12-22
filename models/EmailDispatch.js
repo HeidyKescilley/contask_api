@@ -9,6 +9,23 @@ const EmailDispatch = db.define(
       type: DataTypes.STRING,
       allowNull: false,
     },
+    kind: {
+      type: DataTypes.ENUM("automation", "broadcast"),
+      allowNull: false,
+      defaultValue: "automation",
+      comment: "automation = um envio por empresa selecionada; broadcast = Comunicado/Aviso, um envio por endereço único",
+    },
+    audienceFilters: {
+      type: DataTypes.JSON,
+      allowNull: true,
+      comment: "Só para kind = broadcast: filtros de empresa aplicados no momento do envio (ver services/broadcastAudience.js)",
+    },
+    includeUsers: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+      comment: "Só para kind = broadcast: envia também para os usuários validados do sistema",
+    },
     mode: {
       type: DataTypes.ENUM("manual", "automatic"),
       allowNull: false,
